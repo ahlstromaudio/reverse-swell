@@ -329,6 +329,7 @@ async function connect() {
     }
   }
   Luna.bindShortcuts(luna);
+  void help.firstRun(luna.preferences.context(SwellPresets.PREFS)).catch(() => undefined);
   const me = await luna.gui.thisInstance().catch(() => undefined);
   if (me?.addOnId) addOnId = me.addOnId;
   await luna.plugins.load();
@@ -339,6 +340,47 @@ async function connect() {
   luna.status.onChange(() => { if (luna.status.value === 'disconnected') say('reconnecting…'); });
   await bindSession();
 }
+
+// ---- Tutorial ----
+
+const TOUR_STEPS = [
+  {
+    title: 'Welcome to Reverse Swell',
+    body: '<p>Reverse Swell prints your audio through your own reverb or delay, reverses it, and lines it up so the swell rises into the phrase.</p><p>This quick tour shows each part of the window. It takes about a minute.</p>',
+  },
+  {
+    title: 'Select the audio',
+    target: '#sel',
+    body: '<p>In LUNA, select the phrase or hit you want to swell into, on one track. The range shows here.</p><p>The swell ends where your selection starts.</p>',
+  },
+  {
+    title: 'Choose an effect',
+    target: 'section[aria-labelledby="h-fx"]',
+    body: '<p>Pick <b>Reverb</b> or <b>Delay</b> (or <b>All</b> for plugins LUNA doesn\'t tag), then a plugin and one of its presets.</p><p>Or choose <b>One already in this session</b> to copy an insert you\'ve already dialed in. The original is left alone.</p>',
+  },
+  {
+    title: 'Shape the swell',
+    target: 'section[aria-labelledby="h-shape"]',
+    body: '<p><b>Classic</b> reverses the audio, runs it through the effect, and flips it back, so the effect swells into the phrase.</p><p><b>Reversed phrase</b> leads in with the phrase itself played backwards. <b>Tail</b> sets how long the swell is, in beats.</p>',
+  },
+  {
+    title: 'Set up, tweak, render',
+    target: ['#idle-actions', '#job-actions'],
+    body: '<p><b>Set up swell</b> puts the effect on a temporary track and opens its window. Adjust it, and use <b>Audition</b> to hear the print.</p><p>Then <b>Render swell</b> places it on a Swell track under yours. <b>Cancel</b> removes the temporary track.</p>',
+  },
+  {
+    title: 'Save presets',
+    target: 'section[aria-labelledby="h-presets"]',
+    body: '<p>Like a setting? Name it and click <b>Save preset</b>. It keeps the plugin, its settings and the swell options, for any session on this computer.</p>',
+  },
+  {
+    title: 'That\'s it',
+    target: '#help',
+    body: '<p>Click <b>?</b> any time to see this tour again. Cmd+Z in LUNA undoes a rendered swell.</p>',
+  },
+];
+
+const help = AddOnTour.setup({ name: SwellPresets.PREFS, steps: TOUR_STEPS, icon: 'icon.png', button: $('help') });
 
 wire();
 connect().catch(fail);

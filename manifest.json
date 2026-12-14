@@ -2,7 +2,7 @@
     "package_name": "Reverse Swell",
     "id": "com.connor.reverse-swell",
     "title": "Reverse Swell",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "description": "Turn the selected audio into a reverse reverb or reverse delay swell that rises into it, using your own plugins",
     "categories": [
         "Editing",

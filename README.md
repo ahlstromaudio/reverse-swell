@@ -15,6 +15,12 @@ swell that rises into it, using a reverb or delay you own, with your settings.
    source track's folder. A track's later swells go on its existing Swell track, wherever you
    moved it.
 
+## Tutorial
+
+The first time Reverse Swell opens on a computer, a short tutorial points at each part of the
+window. The **?** button in the title bar shows it again. "Seen" is kept in LUNA's preferences
+(context `com.connor.reverse-swell`, key `tutorialSeen`), next to the presets.
+
 ## Presets
 
 A preset keeps the plugin, its settings, and the swell options (effect type, style, tail,
