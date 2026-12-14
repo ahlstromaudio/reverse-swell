@@ -1,0 +1,25 @@
+{
+    "package_name": "Reverse Swell",
+    "id": "com.connor.reverse-swell",
+    "title": "Reverse Swell",
+    "version": "0.2.0",
+    "description": "Turn the selected audio into a reverse reverb or reverse delay swell that rises into it, using your own plugins",
+    "categories": [
+        "Editing",
+        "Create"
+    ],
+    "sdk_version": "3.1.2",
+    "min_luna_version": "3.1.2",
+    "engines": [
+        "luna"
+    ],
+    "html": "index.html",
+    "icon": "icon.png",
+    "target": "window",
+    "floating": true,
+    "show_with_session": false,
+    "unload_on_close": true,
+    "width": 380,
+    "height": 690,
+    "screenshot": "screenshot.png"
+}
