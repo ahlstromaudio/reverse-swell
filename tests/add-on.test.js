@@ -211,7 +211,7 @@ describe('making the swell', () => {
     const tempClips = session.playlistFor(job.temp).clips.items;
     expect(tempClips.map((c) => [c.start.value, c.stop.value])).toEqual([[8 * BEAT, 12 * BEAT]]);
 
-    const { track, clip, placement } = await L.render(session, io, job, { tailBeats: 2 });
+    const { track, clip, placement } = await L.render(session, io, job, { tailBeats: 2, entryWaitMs: 0 });
     await settle(ctx);
     // The print covers the phrase plus the 2-beat tail.
     expect(io.bounces[1].range).toEqual({ startTick: 8 * BEAT, stopTick: 14 * BEAT });
@@ -243,7 +243,7 @@ describe('making the swell', () => {
     expect(job.slot.pluginId.value).toBe('com.uaudio.uadx.galaxy');
     expect(echo.pluginId.value).toBe('com.uaudio.uadx.galaxy'); // the original stays
 
-    const { track, clip } = await L.render(session, io, job, { tailBeats: 4 });
+    const { track, clip } = await L.render(session, io, job, { tailBeats: 4, entryWaitMs: 0 });
     await settle(ctx);
     expect(io.bounces[1].range).toEqual({ startTick: 8 * BEAT, stopTick: 16 * BEAT });
     // 2 s phrase + 2 s tail = 4 s = 8 beats, ending where the phrase starts.
@@ -292,7 +292,7 @@ describe('where new tracks go', () => {
     const job = await L.prepare(session, io, { sel: L.selection(session), mode: 'classic', effect: { pluginId: 'com.uaudio.uadx.plate' } });
     await settle(ctx);
     expect(order(session)).toEqual(['Drums', 'Vocal', 'Swell FX (temp)', 'Bass']);
-    await L.render(session, io, job, { tailBeats: 2 });
+    await L.render(session, io, job, { tailBeats: 2, entryWaitMs: 0 });
     await settle(ctx);
     expect(order(session)).toEqual(['Drums', 'Vocal', 'Vocal Swell', 'Bass']);
   });
@@ -307,7 +307,7 @@ describe('where new tracks go', () => {
     const job = await L.prepare(session, io, { sel: L.selection(session), mode: 'classic', effect: { pluginId: 'com.uaudio.uadx.plate' } });
     await settle(ctx);
     expect(job.temp.folderUid.value).toBe(folder.id);
-    const { track } = await L.render(session, io, job, { tailBeats: 2 });
+    const { track } = await L.render(session, io, job, { tailBeats: 2, entryWaitMs: 0 });
     await settle(ctx);
     expect(track.folderUid.value).toBe(folder.id);
     const inOrder = session.channelsInOrder.map((c) => c.name.value);
@@ -381,5 +381,228 @@ describe('presets', () => {
     const again = globalThis.SwellPresets.library(luna.preferences.context(globalThis.SwellPresets.PREFS));
     expect((await again.list()).map((p) => p.name)).toEqual(['Dub throw']);
     expect((await again.get(id)).params).toEqual({ input: 0.3 });
+  });
+});
+
+describe('Try Another (SDK 3.1.3 undo history)', () => {
+  async function swelled(ctx, { swellEntry = true } = {}) {
+    const { engine, session } = ctx;
+    engine.setValue(MAIN, 'selection_start', 8 * BEAT);
+    engine.setValue(MAIN, 'selection_stop', 12 * BEAT);
+    engine.setValue(MAIN, 'selection_tracks', ['Vocal']);
+    const earlier = engine.addUndoEntry('abc', 'Earlier edit');
+    await settle(ctx);
+    const io = fakeIo(session, { drySec: 2, tailSec: 1 });
+    const job = await L.prepare(session, io, { sel: L.selection(session), mode: 'classic', effect: { pluginId: 'com.uaudio.uadx.plate' } });
+    // The mock lists undo entries but does not record one per edit; LUNA does.
+    if (swellEntry) engine.addUndoEntry('abc', 'Insert Clip');
+    await settle(ctx);
+    const out = await L.render(session, io, job, { tailBeats: 2, entryWaitMs: 0 });
+    await settle(ctx);
+    return { ...out, earlier, job };
+  }
+
+  it('notes the undo entries before the swell was set up and after it was placed', async () => {
+    const ctx = await connected();
+    const { record, earlier, clip, track } = await swelled(ctx);
+    expect(record).toMatchObject({ sessionUid: 'abc', beforeUid: earlier, clipId: clip.id, swellTrackId: track.id, createdTrack: true });
+    expect(record.afterUid).toBe(ctx.session.undoUid.value);
+    expect(record.afterUid).not.toBe(earlier);
+    expect(L.tryAnotherProblem(ctx.session, record)).toBe('');
+  });
+
+  it('undoes back to before the swell: its clip and the Swell track it made go', async () => {
+    const ctx = await connected();
+    const { session } = ctx;
+    const { record } = await swelled(ctx);
+    await L.undoLast(session, record);
+    await settle(ctx);
+    expect(session.undoUid.value).toBe(record.beforeUid);
+    expect(session.tracks.items.map((t) => t.name.value)).toEqual(['Vocal', 'Bass']);
+    expect(L.tryAnotherProblem(session, record)).toMatch(/edited after/);
+  });
+
+  it('keeps a Swell track that was there before, with its other swells', async () => {
+    const ctx = await connected();
+    const { session } = ctx;
+    const [existing] = await session.newTrack({ name: 'Vocal Swell', stemFormat: 'stereo' });
+    await session.insertClip({ trackUid: existing.id, sourceUid: (await session.uploadFile({ bytes: A.encodeWav(ramp(1)), name: 'old.wav' })).id, startTick: 0, stopTick: BEAT, sourceStartNs: 0, sourceStopNs: 1e9, name: 'older swell' });
+    await settle(ctx);
+    const { record } = await swelled(ctx);
+    expect(record.createdTrack).toBe(false);
+    await L.undoLast(session, record);
+    await settle(ctx);
+    const lane = session.playlistFor(session.tracks.byId(existing.id));
+    await lane.clips.load();
+    expect(lane.clips.items.map((c) => c.name.value)).toEqual(['older swell']);
+  });
+
+  it('is off once something else was edited after the swell', async () => {
+    const ctx = await connected();
+    const { record } = await swelled(ctx);
+    ctx.engine.addUndoEntry('abc', 'Volume Change');
+    await settle(ctx);
+    expect(L.tryAnotherProblem(ctx.session, record)).toMatch(/edited after/);
+    await expect(L.undoLast(ctx.session, record)).rejects.toThrow(/edited after/);
+    expect(ctx.session.tracks.byId(record.swellTrackId)).toBeDefined();
+    expect(L.tryAnotherProblem(ctx.session, null)).toMatch(/Make a swell first/);
+  });
+});
+
+describe('a run cut off by the window closing', () => {
+  async function prepared() {
+    const ctx = await connected();
+    ctx.engine.setValue(MAIN, 'selection_start', 8 * BEAT);
+    ctx.engine.setValue(MAIN, 'selection_stop', 12 * BEAT);
+    ctx.engine.setValue(MAIN, 'selection_tracks', ['Vocal']);
+    await settle(ctx);
+    const io = fakeIo(ctx.session, { drySec: 2, tailSec: 1 });
+    const job = await L.prepare(ctx.session, io, { sel: L.selection(ctx.session), mode: 'classic', effect: { pluginId: 'com.uaudio.uadx.plate' } });
+    await settle(ctx);
+    return { ...ctx, io, job };
+  }
+
+  it('finds the temporary track an interrupted run left behind', async () => {
+    const ctx = await prepared();
+    expect(L.leftovers(ctx.session).map((t) => t.id)).toEqual([ctx.job.temp.id]);
+  });
+
+  it('keeps the prepared job as plain data and picks it up again, ready to render', async () => {
+    const ctx = await prepared();
+    const saved = JSON.parse(JSON.stringify(L.jobRecord(ctx.job, ctx.session)));
+    const job = await L.resumeJob(ctx.session, saved);
+    expect(job.temp.id).toBe(ctx.job.temp.id);
+    expect(job.slot.pluginId.value).toBe('com.uaudio.uadx.plate');
+    expect(job).toMatchObject({ sel: ctx.job.sel, mode: 'classic', drySec: ctx.job.drySec, prepUid: ctx.job.prepUid });
+    const { clip } = await L.render(ctx.session, ctx.io, job, { tailBeats: 2, entryWaitMs: 0 });
+    await settle(ctx);
+    expect([clip.start.value, clip.stop.value]).toEqual([6 * BEAT, 8 * BEAT]);
+    expect(L.leftovers(ctx.session)).toEqual([]);
+  });
+
+  it('does not pick up a job from another session or whose track is gone', async () => {
+    const ctx = await prepared();
+    const saved = L.jobRecord(ctx.job, ctx.session);
+    expect(await L.resumeJob(ctx.session, { ...saved, sessionUid: 'other' })).toBeUndefined();
+    await L.cancel(ctx.job);
+    await settle(ctx);
+    expect(await L.resumeJob(ctx.session, saved)).toBeUndefined();
+  });
+
+  it('cleans up leftover temporary tracks', async () => {
+    const ctx = await prepared();
+    expect(await L.cleanUp(ctx.session)).toBe(1);
+    await settle(ctx);
+    expect(L.leftovers(ctx.session)).toEqual([]);
+    expect(ctx.session.tracks.items.map((t) => t.name.value)).toEqual(['Vocal', 'Bass']);
+  });
+});
+
+describe('Undo All, and Try Another setting up the new effect', () => {
+  async function swelled(ctx) {
+    const { engine, session } = ctx;
+    engine.setValue(MAIN, 'selection_start', 8 * BEAT);
+    engine.setValue(MAIN, 'selection_stop', 12 * BEAT);
+    engine.setValue(MAIN, 'selection_tracks', ['Vocal']);
+    engine.addUndoEntry('abc', 'Earlier edit');
+    await settle(ctx);
+    const io = fakeIo(session, { drySec: 2, tailSec: 1 });
+    const job = await L.prepare(session, io, { sel: L.selection(session), mode: 'classic', effect: { pluginId: 'com.uaudio.uadx.plate' } });
+    engine.addUndoEntry('abc', 'Insert Clip'); // the entry LUNA records; the mock does not
+    await settle(ctx);
+    const out = await L.render(session, io, job, { tailBeats: 2, entryWaitMs: 0 });
+    await settle(ctx);
+    return { ...out, io };
+  }
+  const names = (session) => session.tracks.items.map((t) => t.name.value);
+
+  it('steps back through the undo history while the swell is the newest edit', async () => {
+    const ctx = await connected();
+    const { record } = await swelled(ctx);
+    expect(L.undoAllProblem(ctx.session, record)).toBe('');
+    expect(await L.undoAll(ctx.session, record)).toEqual({ swell: 'undone', temps: 0 });
+    await settle(ctx);
+    expect(ctx.session.undoUid.value).toBe(record.beforeUid);
+    expect(names(ctx.session)).toEqual(['Vocal', 'Bass']);
+    expect(L.undoAllProblem(ctx.session, record)).toMatch(/already gone/);
+  });
+
+  it('after a later edit, deletes the Swell track it made (and nothing else) without undoing', async () => {
+    const ctx = await connected();
+    const { record } = await swelled(ctx);
+    const later = ctx.engine.addUndoEntry('abc', 'Volume Change');
+    await settle(ctx);
+    expect(await L.removeLast(ctx.session, record)).toBe('deleted');
+    await settle(ctx);
+    expect(names(ctx.session)).toEqual(['Vocal', 'Bass']);
+    expect(ctx.session.undoUid.value).toBe(later);
+  });
+
+  it('after a later edit, deletes only the clip from a Swell track with other swells on it', async () => {
+    const ctx = await connected();
+    const { record, track } = await swelled(ctx);
+    const src = await ctx.session.uploadFile({ bytes: A.encodeWav(ramp(1)), name: 'mine.wav' });
+    await ctx.session.insertClip({ trackUid: track.id, sourceUid: src.id, startTick: 20 * BEAT, stopTick: 21 * BEAT, sourceStartNs: 0, sourceStopNs: 1e9, name: 'kept' });
+    ctx.engine.addUndoEntry('abc', 'Insert Clip'); // the user's own edit since the swell
+    await settle(ctx);
+    expect(await L.removeLast(ctx.session, record)).toBe('deleted');
+    await settle(ctx);
+    const lane = ctx.session.playlistFor(ctx.session.tracks.byId(track.id));
+    await lane.clips.load();
+    expect(lane.clips.items.map((c) => c.name.value)).toEqual(['kept']);
+  });
+
+  it('also removes a swell being set up and leftover temporary tracks', async () => {
+    const ctx = await connected();
+    const { session, engine } = ctx;
+    engine.setValue(MAIN, 'selection_start', 8 * BEAT);
+    engine.setValue(MAIN, 'selection_stop', 12 * BEAT);
+    engine.setValue(MAIN, 'selection_tracks', ['Vocal']);
+    await settle(ctx);
+    expect(L.undoAllProblem(session, null, null)).toMatch(/Nothing to undo/);
+    const io = fakeIo(session, { drySec: 2, tailSec: 1 });
+    const job = await L.prepare(session, io, { sel: L.selection(session), mode: 'classic', effect: { pluginId: 'com.uaudio.uadx.plate' } });
+    await session.newTrack({ name: 'Swell FX (temp) 2' }); // left by an earlier run
+    await settle(ctx);
+    expect(L.undoAllProblem(session, null, job)).toBe('');
+    expect(await L.undoAll(session, null, job)).toEqual({ swell: 'gone', temps: 1 });
+    await settle(ctx);
+    expect(names(session)).toEqual(['Vocal', 'Bass']);
+  });
+
+  it('Try Another: the new effect is set up on a fresh temp track, then lands where the old swell was', async () => {
+    const ctx = await connected();
+    const { session } = ctx;
+    const { record, clip: old, track } = await swelled(ctx);
+    await track.name.set('My Swells'); // renamed by the user: still the same track
+    await settle(ctx);
+    expect(await L.removeLast(session, record)).toBe('undone');
+    await settle(ctx);
+    // undoTo would take the Swell track the swell made; in the mock it stays, renamed. Both work:
+    const keep = session.tracks.byId(record.swellTrackId) ? record.swellTrackId : undefined;
+    const io = fakeIo(session, { drySec: 2, tailSec: 1 });
+    const job = await L.prepare(session, io, { sel: record.sel, mode: 'classic', effect: { pluginId: 'com.uaudio.uadx.galaxy' } });
+    if (keep) job.replaces = { swellTrackId: keep };
+    await settle(ctx);
+    // A fresh temp track with the new plugin in its first, empty slot: no plugin swapped in place.
+    expect(job.temp.id).not.toBe(record.swellTrackId);
+    expect(job.slot.pluginId.value).toBe('com.uaudio.uadx.galaxy');
+    expect(L.jobRecord(job, session).replaces).toEqual(job.replaces);
+    const { clip, track: on } = await L.render(session, io, job, { tailBeats: 2, entryWaitMs: 0 });
+    await settle(ctx);
+    expect([clip.start.value, clip.stop.value]).toEqual([old.start.value ?? 6 * BEAT, old.stop.value ?? 8 * BEAT]);
+    if (keep) expect(on.id).toBe(keep);
+    else expect(on.name.value).toBe('Vocal Swell');
+  });
+
+  it('keeps the last swell in the session, outside the undo history', async () => {
+    const ctx = await connected();
+    const before = ctx.session.undoUid.value;
+    await L.remember(ctx.session, { clipId: 'c1' });
+    await settle(ctx);
+    expect(await L.recall(ctx.session)).toEqual({ clipId: 'c1' });
+    expect(ctx.session.undoUid.value).toBe(before);
+    await L.remember(ctx.session, null);
+    expect(await L.recall(ctx.session)).toBeUndefined();
   });
 });

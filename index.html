@@ -36,6 +36,8 @@
     [hidden] { display: none !important; }
     #status { min-height: 18px; color: var(--luna-list-color-text-detail, #BAC3CA); }
     #status.err { color: #ff8a80; }
+    #leftover { padding: 6px 8px; border-radius: 4px; background: rgba(255, 187, 0, .12); border: 1px solid var(--accent); display: flex; flex-direction: column; gap: 6px; }
+    #leftover .actions { margin: 0; }
     progress { width: 100%; height: 4px; accent-color: var(--accent); }
     footer { padding: 5px 10px; color: var(--luna-list-color-text-index, #AEB8C0); font-size: 11px; border-top: 1px solid var(--luna-list-color-border, #111314); }
   </style>
@@ -43,6 +45,13 @@
 <body>
   <header><h1>Reverse Swell</h1><button id="help" class="tour-help" aria-label="Show the tutorial" title="Show the tutorial">?</button></header>
   <main>
+    <div id="leftover" role="alert" hidden>
+      <span id="leftover-text"></span>
+      <div class="actions">
+        <button class="primary" id="resume" hidden title="Pick up the swell where it stopped: the effect is still on its temporary track">Resume</button>
+        <button id="clean" title="Delete the leftover temporary track">Remove it</button>
+      </div>
+    </div>
     <section aria-labelledby="h-sel">
       <h2 id="h-sel">Selection</h2>
       <div id="sel" aria-live="polite">connecting…</div>
@@ -94,13 +103,17 @@
 
     <div class="actions" id="idle-actions">
       <button class="primary" id="prepare">Set up swell</button>
+      <button id="again" hidden title="Remove the last swell and set it up again with the effect chosen above">Try Another</button>
+      <button id="undo-all" disabled title="Nothing to undo: make a swell first.">Undo All</button>
     </div>
+    <div class="hint" id="again-hint" hidden>Pick another reverb, delay or preset above, then Try Another: the old swell goes, and the new effect opens to tweak before you render it.</div>
     <div class="actions" id="job-actions" hidden>
       <button id="open">Plugin window</button>
       <button id="audition" aria-pressed="false">Audition</button>
       <button class="primary" id="render">Render swell</button>
       <button id="cancel">Cancel</button>
     </div>
+    <div class="hint" id="keep-open" hidden>Keep this window open while it renders: closing it stops the render.</div>
     <progress id="progress" max="1" value="0" hidden></progress>
     <div id="status" role="status"></div>
   </main>

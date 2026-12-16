@@ -13,7 +13,47 @@ swell that rises into it, using a reverb or delay you own, with your settings.
    Swell") right under the source track, ending exactly where the selection starts, and the
    temporary track is removed. **Cancel** removes it without rendering. New tracks stay in the
    source track's folder. A track's later swells go on its existing Swell track, wherever you
-   moved it.
+   moved it. Keep the window open while it renders: closing it stops the render.
+5. **Try Another**: pick a different reverb, delay or preset and click Try Another. The old
+   swell is removed, then the new effect is set up over the same audio on a fresh temporary
+   track and its window opens. Tweak and audition it, then **Render swell**: the new swell goes
+   where the old one was, on the same Swell track (made again under the source track if the
+   old swell had made it).
+6. **Undo All** removes the last swell in one click, with its Swell track if the swell made it
+   (and nothing else is on it), a swell being set up, and any leftover temporary track.
+
+Removing a swell (Undo All, or Try Another's first step) is one step back through LUNA's undo
+history while the swell is the newest edit. Once you have edited something else, LUNA's undo
+can't skip over your edit, so the swell is deleted instead, as one new undo step, and your edits
+stay.
+
+## v0.5
+
+- **Undo All** (above).
+- **Try Another** reworked: it no longer renders straight away with the preset or the plugin's
+  defaults. It removes the old swell, sets up the new effect, opens its plugin window, and waits
+  for Render swell, which puts the new swell in the old one's place.
+- The last swell's record lives in the session's own storage
+  (`com.connor.reverse-swell.last`, outside the undo history), so each session remembers its
+  own swell across the window closing.
+
+## v0.4 (LUNA Builder SDK 3.1.3, LUNA 3.1.3)
+
+- **Try Another** (above), with `session.undoHistory` and `session.undoTo()`: the history is
+  read before the swell is set up and after it is placed. The undo takes away the swell clip,
+  a Swell track it made (an existing one stays, with its other swells) and the temporary
+  track's steps. The bounced and uploaded files stay in the session (LUNA can't delete a
+  source); unused-media cleanup can remove them. The last swell is remembered in LUNA's
+  preferences, so Try Another still works after the window is closed and opened again.
+- **A window closed mid-swell**: LUNA 3.1.3 unloads a closed Add On window at once, which stops
+  a render in progress. The job is kept in LUNA's preferences while it runs; when the window
+  opens again and finds the "Swell FX (temp)" track, it offers **Resume** (the effect is still
+  set up: render again) or **Remove it**. A "Keep this window open" note shows while rendering.
+  `unload_on_close` stays `true`: keeping a closed page running just to finish a render would
+  leave a hidden page holding memory, and a resumable job covers it.
+- No plugin is ever swapped in an occupied slot (LUNA 3.1.3 can crash on that): the effect
+  always goes into an empty slot on a new temporary track.
+- Manifest: `sdk_version` and `min_luna_version` 3.1.3; the unused `engines` field is gone.
 
 ## Tutorial
 
@@ -65,10 +105,10 @@ cleanup can remove the temporary ones later.
 - Undo: the clip placement is one undo step, but the bounces, uploads and temporary track are
   separate steps. Delete the clip, or Cmd+Z a few times.
 - Placing new tracks under the source track is a separate undo step (LUNA's track reorder).
-- 16 tests run against the SDK's mock LUNA (`npm test`). Reverbs or delays from other makers
+- 33 tests run against the SDK's mock LUNA (`npm test`). Reverbs or delays from other makers
   that LUNA doesn't tag as such show up under All.
 
-Built with `@uaudio/luna-builder-sdk`.
+Built with `@uaudio/luna-builder-sdk` 3.1.3.
 
 | File | Purpose |
 |---|---|

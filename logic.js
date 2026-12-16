@@ -16,11 +16,15 @@
 const ADD_ON_ID = 'com.connor.reverse-swell';
 const NS = 1e9;
 
+/** The temporary track an effect is printed on. One left in a session is from an interrupted run. */
+const TEMP_NAME = 'Swell FX (temp)';
+
 const REVERB = /reverb|verb\b|plate|hall\b|chamber|spring|room\b|ambien|space/i;
 const DELAY = /delay|echo|tape ?echo|ping ?pong/i;
 
 const SwellLogic = {
   ADD_ON_ID,
+  TEMP_NAME,
 
   /** Tail lengths offered, in beats (quarter notes, tempo synced). */
   TAILS: [
@@ -186,6 +190,9 @@ const SwellLogic = {
     const track = session.tracks.byId(sel.trackId);
     if (!track) throw new Error('The selected track is gone.');
     const range = { startTick: sel.start, stopTick: sel.stop };
+    // Where LUNA's undo history stands before this swell, for Try Another.
+    await session.undoHistory?.load().catch(() => undefined);
+    const beforeUid = SwellLogic.undoPoint(session);
 
     onStatus('Bouncing the selection…');
     const dry = await io.bounce(track.id, range, 'post_effects', (p) => onStatus(`Bouncing the selection… ${Math.round(p * 100)}%`));
@@ -195,7 +202,7 @@ const SwellLogic = {
     const prepUid = await io.upload(SwellAudio.encodeWav(audio), `${track.name.value ?? 'Audio'} ${mode === 'classic' ? 'reversed' : 'dry'}.wav`);
 
     onStatus('Setting up the effect…');
-    const temp = await SwellLogic.newTrackUnder(session, track, { name: 'Swell FX (temp)', stemFormat: 'stereo', makeNameUnique: true });
+    const temp = await SwellLogic.newTrackUnder(session, track, { name: TEMP_NAME, stemFormat: 'stereo', makeNameUnique: true });
     try {
       await session.insertClip({ trackUid: temp.id, sourceUid: prepUid, startTick: sel.start, stopTick: sel.stop, sourceStartNs: 0, sourceStopNs: Math.round(drySec * NS), name: 'Swell source' });
       await temp.effects.load();
@@ -212,7 +219,7 @@ const SwellLogic = {
         }
       }
       onStatus('');
-      return { sel, mode, drySec, temp, slot, trackId: track.id, trackName: track.name.value ?? '', effectName: slot.pluginName.value || effect.name || '', prepUid };
+      return { sel, mode, drySec, temp, slot, trackId: track.id, trackName: track.name.value ?? '', effectName: slot.pluginName.value || effect.name || '', prepUid, beforeUid };
     } catch (e) {
       await temp.delete().catch(() => undefined);
       throw e;
@@ -223,7 +230,9 @@ const SwellLogic = {
    * Step 2. Print the temporary track with its tail, reverse it, and place the swell on a
    * "Swell" track. Removes the temporary track. Returns { track, clip, placement }.
    */
-  async render(session, io, job, { tailBeats, full = false, onStatus = () => {} }) {
+  async render(session, io, job, { tailBeats, full = false, onStatus = () => {}, entryWaitMs = 2000 }) {
+    // Try Another: the new swell goes on the track the old one was on, if it is still there.
+    const keepOn = job.replaces?.swellTrackId ? session.tracks.byId(job.replaces.swellTrackId) : undefined;
     const { sel, mode, temp, slot } = job;
     if (slot.editorOpen?.value) await slot.closeEditor({ wait: false }).catch(() => undefined);
     const tailEnd = SwellLogic.tailEndTick(sel, tailBeats);
@@ -241,7 +250,9 @@ const SwellLogic = {
     onStatus('Placing the swell…');
     const name = SwellLogic.clipName(job.trackName, job.effectName, mode);
     const swellUid = await io.upload(SwellAudio.encodeWav(piece), `${name}.wav`);
-    const target = await SwellLogic.swellTrack(session, session.tracks.byId(job.trackId) ?? { id: job.trackId, name: { value: job.trackName } });
+    const source = session.tracks.byId(job.trackId) ?? { id: job.trackId, name: { value: job.trackName } };
+    const createdTrack = !keepOn && !session.tracks.items.some((t) => t.name.value === SwellLogic.swellTrackName(source.name?.value));
+    const target = keepOn ?? await SwellLogic.swellTrack(session, source);
     const clip = await session.insertClip({
       trackUid: target.id,
       sourceUid: swellUid,
@@ -253,7 +264,212 @@ const SwellLogic = {
     });
     await SwellLogic.cancel(job);
     onStatus('');
-    return { track: target, clip, placement: where };
+    // LUNA records each edit's undo entry as it lands; let the last one show before reading it.
+    const beforeUid = job.beforeUid ?? Luna.UNDO_ORIGIN_UID;
+    await Luna.settle(() => SwellLogic.undoPoint(session) !== beforeUid, 'undo entry', { timeoutMs: entryWaitMs }).catch(() => undefined);
+    if (entryWaitMs) await new Promise((r) => setTimeout(r, 150));
+    const record = {
+      sessionUid: session.id,
+      beforeUid,
+      afterUid: SwellLogic.undoPoint(session),
+      clipId: clip.id,
+      swellTrackId: target.id,
+      createdTrack,
+      sel: job.sel,
+      trackId: job.trackId,
+      effectName: job.effectName,
+    };
+    return { track: target, clip, placement: where, record };
+  },
+
+  // ---- Try Another (SDK 3.1.3: session.undoHistory and session.undoTo) ----
+
+  /** The current undo entry: the one the next undo would undo, or the origin when there is none. */
+  undoPoint(session) {
+    return session.undoUid?.value ?? Luna.UNDO_ORIGIN_UID;
+  },
+
+  /**
+   * Why Try Another can't swap the last swell now, or '' when it can: only while the newest
+   * undo entry is still the swell's own, so it never undoes something the user did since.
+   */
+  tryAnotherProblem(session, record) {
+    if (!record || !session || record.sessionUid !== session.id) return 'Make a swell first.';
+    if (SwellLogic.undoPoint(session) !== record.afterUid) return 'Something was edited after the last swell, so Try Another is off (it would undo that too). Set up a new swell instead.';
+    const history = session.undoHistory;
+    if (record.beforeUid !== Luna.UNDO_ORIGIN_UID && history?.items.length && !history.byId(record.beforeUid)) {
+      return "LUNA's undo history no longer goes back to before the last swell.";
+    }
+    return '';
+  },
+
+  /**
+   * Undo the last swell in one step back through LUNA's history (`session.undoTo`), to the
+   * entry just before it was set up: its clip, a Swell track it made, and the temporary track's
+   * steps all go. The files it uploaded stay in the session (LUNA can't delete a source). If
+   * the clip, or a Swell track it made that is now empty, is still listed, it is deleted.
+   */
+  async undoLast(session, record) {
+    const why = SwellLogic.tryAnotherProblem(session, record);
+    if (why) throw new Error(why);
+    await session.undoTo(record.beforeUid);
+    const lane = () => { const t = session.tracks.byId(record.swellTrackId); return t && session.playlistFor(t); };
+    const clipLeft = () => lane()?.clips.byId(record.clipId);
+    await Luna.settle(() => !clipLeft(), 'swell undone', {
+      timeoutMs: 3000,
+      refresh: async () => { await session.tracks.reload(); await lane()?.clips.reload(); },
+    }).catch(() => undefined);
+    const clip = clipLeft();
+    if (clip) await clip.delete();
+    const track = session.tracks.byId(record.swellTrackId);
+    if (record.createdTrack && track) {
+      const l = session.playlistFor(track);
+      await l?.clips.load();
+      if (!l || l.clips.items.length === 0) await track.delete();
+    }
+  },
+
+  // ---- A run cut off by the window closing (LUNA 3.1.3 unloads a closed window) ----
+
+  /** Temporary tracks left in the session by a swell that never finished. */
+  leftovers(session) {
+    return session.tracks.items.filter((t) => (t.name.value ?? '').startsWith(TEMP_NAME));
+  },
+
+  /** A prepared job as plain data, kept in a preference so a reopened window can pick it up. */
+  jobRecord(job, session) {
+    return {
+      sessionUid: session.id,
+      tempId: job.temp.id,
+      sel: job.sel,
+      mode: job.mode,
+      drySec: job.drySec,
+      trackId: job.trackId,
+      trackName: job.trackName,
+      effectName: job.effectName,
+      prepUid: job.prepUid,
+      beforeUid: job.beforeUid,
+      replaces: job.replaces,
+    };
+  },
+
+  /**
+   * The job a kept record describes, if its temporary track is still here with its effect:
+   * ready to render again. `undefined` when it can't be picked up.
+   */
+  async resumeJob(session, rec) {
+    if (!rec || rec.sessionUid !== session.id) return undefined;
+    const temp = session.tracks.byId(rec.tempId);
+    if (!temp) return undefined;
+    await temp.effects.load();
+    const slot = temp.loadedEffects[0];
+    if (!slot) return undefined;
+    const { tempId, sessionUid, ...rest } = rec;
+    return { ...rest, temp, slot };
+  },
+
+  // ---- Removing the last swell: Undo All, and the first step of Try Another ----
+
+  /** The last swell's clip, if it is still on its track. */
+  swellClip(session, record) {
+    const track = record && session.tracks.byId(record.swellTrackId);
+    return track && session.playlistFor(track)?.clips.byId(record.clipId);
+  },
+
+  /**
+   * Remove the last swell. While it is still the newest thing in LUNA's undo history this is
+   * one step back through it (`undoTo`), which also takes back its Swell track (if it made one)
+   * and its temporary track's steps. Once something else was edited, LUNA's undo can't skip
+   * over that, so the swell is deleted as a new edit, one undo step, and later edits stay: its
+   * Swell track if the swell made it and holds nothing else, else just its clip. Resolves to
+   * 'undone', 'deleted' or 'gone' (nothing left to remove).
+   */
+  async removeLast(session, record, { deadlineMs = 10_000 } = {}) {
+    if (!record || record.sessionUid !== session.id) return 'gone';
+    const clip = SwellLogic.swellClip(session, record);
+    if (!clip) return 'gone';
+    if (!SwellLogic.tryAnotherProblem(session, record)) {
+      await SwellLogic.undoLast(session, record);
+      return 'undone';
+    }
+    const track = session.tracks.byId(record.swellTrackId);
+    const lane = session.playlistFor(track);
+    await lane.clips.load();
+    const alone = record.createdTrack && lane.clips.items.every((c) => c.id === record.clipId);
+    await SwellLogic.withDeadline(session, 'removing the swell', () => (alone ? track.delete() : clip.delete()), deadlineMs);
+    return 'deleted';
+  },
+
+  /** Why Undo All has nothing to do, or '' when it has. */
+  undoAllProblem(session, record, job) {
+    if (!session) return 'Open a session in LUNA.';
+    if (job || SwellLogic.leftovers(session).length) return '';
+    if (!record || record.sessionUid !== session.id) return 'Nothing to undo: make a swell first.';
+    if (!SwellLogic.swellClip(session, record)) return 'The last swell is already gone.';
+    return '';
+  },
+
+  /**
+   * Undo All: remove everything the Add On did for its most recent swell: a swell being set up
+   * (its temporary track), the last placed swell (see removeLast), and any temporary track an
+   * interrupted run left. Resolves to { swell: 'undone' | 'deleted' | 'gone', temps: n }.
+   */
+  async undoAll(session, record, job) {
+    const why = SwellLogic.undoAllProblem(session, record, job);
+    if (why) throw new Error(why);
+    const jobTemp = job?.temp?.id;
+    if (job) await SwellLogic.cancel(job);
+    const swell = await SwellLogic.removeLast(session, record);
+    const temps = await SwellLogic.cleanUp(session, SwellLogic.leftovers(session).filter((t) => t.id !== jobTemp));
+    return { swell, temps };
+  },
+
+  /** Run one edit, giving up past `deadlineMs`, then ending any transaction it left open. */
+  async withDeadline(session, what, fn, deadlineMs) {
+    let timer;
+    try {
+      return await Promise.race([
+        fn(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`LUNA did not answer within ${deadlineMs / 1000} s while ${what}, so it was stopped.`)), deadlineMs); }),
+      ]);
+    } catch (e) {
+      await session.abortTransaction().catch(() => undefined);
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
+  },
+
+  // ---- The last swell's record, kept in the session (survives the window closing) ----
+
+  MEMORY: 'com.connor.reverse-swell.last',
+
+  /** Keep `value` (or null to forget) in the session's storage, outside the undo history. */
+  async remember(session, value) {
+    const store = session.storage.context(SwellLogic.MEMORY);
+    await store.load();
+    const has = (store.records.value ?? []).includes('last');
+    if (value == null) { if (has) await store.remove('last'); return; }
+    if (has) await store.set('last', 'value', value);
+    else await store.add('last', 'value', value);
+  },
+
+  async recall(session) {
+    const store = session.storage.context(SwellLogic.MEMORY);
+    await store.load();
+    if (!(store.records.value ?? []).includes('last')) return undefined;
+    return store.value('last', 'value').value ?? undefined;
+  },
+
+  /** Delete leftover temporary tracks. Resolves to how many went. */
+  async cleanUp(session, tracks = SwellLogic.leftovers(session)) {
+    let n = 0;
+    for (const t of tracks) {
+      if (t.disposed || !session.tracks.byId(t.id)) continue;
+      await t.delete();
+      n++;
+    }
+    return n;
   },
 
   /** The name of the track a source track's swells go on: "Lead Vocal Swell". */

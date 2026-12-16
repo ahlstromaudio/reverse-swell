@@ -12,6 +12,8 @@ let auditioning = false;
 let sessionOffs = [];
 let library; // saved Reverse Swell presets (SwellPresets.library)
 let loaded = null; // the preset last loaded: { name, pluginId, presetUid, params }
+let prefs; // this Add On's LUNA preference context: survives the window closing
+let last = null; // the last swell placed, for Try Another: SwellLogic.render()'s record
 
 const off = (list) => { for (const u of list.splice(0)) u(); };
 const say = (text, isError = false) => {
@@ -193,6 +195,16 @@ function updateButtons() {
   $('idle-actions').hidden = !!job;
   $('job-actions').hidden = !job;
   $('prepare').disabled = busy || !!sel.error || !chosenEffect();
+  const showAgain = !!last && !!session && last.sessionUid === session.id && !job;
+  $('again').hidden = !showAgain;
+  $('again-hint').hidden = !showAgain;
+  if (showAgain) {
+    $('again').disabled = busy || !chosenEffect();
+    $('again').title = 'Remove the last swell and set it up again with the effect chosen above';
+  }
+  const undoWhy = SwellLogic.undoAllProblem(session, last, job);
+  $('undo-all').disabled = busy || !!undoWhy;
+  $('undo-all').title = undoWhy || 'Remove the last swell, and a Swell track it made, and any temporary track';
   for (const id of ['open', 'audition', 'render', 'cancel']) $(id).disabled = busy;
   $('row-full').hidden = $('mode').value !== 'classic';
   for (const id of ['k-reverb', 'k-delay', 'k-all', 'source', 'plugin', 'preset', 'existing', 'mode', 'rs-preset']) $(id).disabled = busy || !!job;
@@ -216,11 +228,31 @@ async function guarded(fn) {
 
 const io = () => SwellLogic.lunaIo(luna, session, addOnId);
 
+/**
+ * Keep what is under way in LUNA's preferences: LUNA 3.1.3 unloads a closed window at once,
+ * so a reopened window finds the temporary track and can pick the job up (see checkLeftovers).
+ */
+const keepRun = (stage) => prefs?.set('run', stage && job ? { stage, ...SwellLogic.jobRecord(job, session) } : null).catch(() => undefined);
+const keepLast = (record) => { last = record; updateButtons(); return SwellLogic.remember(session, record).catch(() => undefined); };
+
+/** Show the keep-open note while LUNA renders: a closed window's page is gone, and its render with it. */
+async function rendering(fn) {
+  $('keep-open').hidden = false;
+  try { return await fn(); } finally { $('keep-open').hidden = true; }
+}
+
+/** Set up a swell over `sel` with the chosen effect (its plugin window is opened by the caller). */
+async function setUp(sel, effect, replaces) {
+  job = await rendering(() => SwellLogic.prepare(session, io(), { sel, mode: $('mode').value, effect, onStatus: say }));
+  if (replaces) job.replaces = replaces;
+  await keepRun('ready');
+}
+
 function prepare() {
   return guarded(async () => {
     const sel = SwellLogic.selection(session);
     if (sel.error) throw new Error(sel.error);
-    job = await SwellLogic.prepare(session, io(), { sel, mode: $('mode').value, effect: chosenEffect(), onStatus: say });
+    await setUp(sel, chosenEffect());
     if (!$('rs-name').value.trim()) $('rs-name').value = job.effectName;
     $('foot').textContent = 'Tweak the plugin in its window (Audition to hear the print), then Render swell.';
     await job.slot.openEditor().catch(() => undefined);
@@ -228,14 +260,62 @@ function prepare() {
   });
 }
 
+async function renderJob() {
+  await keepRun('render');
+  const { clip, record } = await rendering(() => SwellLogic.render(session, io(), job, { tailBeats: Number($('tail').value), full: $('full').checked, onStatus: say }));
+  job = null;
+  await keepRun(null);
+  await keepLast(record);
+  return clip;
+}
+
 function render() {
   return guarded(async () => {
     await stopAudition();
-    const { clip } = await SwellLogic.render(session, io(), job, { tailBeats: Number($('tail').value), full: $('full').checked, onStatus: say });
-    job = null;
-    $('foot').textContent = 'Done. Cmd+Z in LUNA undoes the clip; the Swell track keeps every swell you make.';
+    const clip = await renderJob();
+    $('foot').textContent = 'Done. Not quite it? Pick another effect and Try Another. Cmd+Z in LUNA undoes the swell too.';
     say(`Placed "${clip.name.value ?? 'swell'}" on the Swell track.`);
     await session.context.reveal(clip.start.value ?? 0).catch(() => undefined);
+  });
+}
+
+/**
+ * Swap the last swell for one with the effect now chosen. The old swell goes first (one step
+ * back through LUNA's undo history, or deleted if you edited since), then the new effect is set
+ * up over the same audio as usual and its plugin window opens, to tweak and audition. Render
+ * swell then puts it where the old one was, on the same Swell track.
+ */
+function tryAnother() {
+  return guarded(async () => {
+    const effect = chosenEffect();
+    if (!effect) throw new Error('Pick an effect first.');
+    const old = last;
+    say('Removing the last swell…');
+    await SwellLogic.removeLast(session, old);
+    await keepLast(null);
+    const swellTrackId = session.tracks.byId(old.swellTrackId) ? old.swellTrackId : undefined;
+    await setUp(old.sel, effect, swellTrackId ? { swellTrackId } : undefined);
+    $('foot').textContent = 'Tweak the new effect in its window (Audition to hear it), then Render swell: it goes where the old swell was.';
+    await job.slot.openEditor().catch(() => undefined);
+    say('Old swell removed. Adjust the new effect, then Render swell.');
+  });
+}
+
+/** Remove everything Reverse Swell did for its most recent swell. */
+function undoAll() {
+  return guarded(async () => {
+    await stopAudition();
+    const { swell, temps } = await SwellLogic.undoAll(session, last, job);
+    job = null;
+    await keepRun(null);
+    await keepLast(null);
+    $('leftover').hidden = true;
+    const parts = [];
+    if (swell === 'undone') parts.push('Undid the last swell');
+    else if (swell === 'deleted') parts.push('Removed the last swell (your edits since then are kept)');
+    if (temps) parts.push(temps === 1 ? 'removed a temporary track' : `removed ${temps} temporary tracks`);
+    say(parts.length ? `${parts.join(', and ')}.` : 'Cancelled the swell being set up.');
+    $('foot').textContent = 'Select audio in LUNA, pick an effect, then Set up swell. Tweak the plugin, then Render.';
   });
 }
 
@@ -244,8 +324,47 @@ function cancel() {
     await stopAudition();
     await SwellLogic.cancel(job);
     job = null;
+    await keepRun(null);
     say('Cancelled.');
   });
+}
+
+// ---- A swell cut off by the window closing ----
+
+/**
+ * A temporary track left in the session means a swell never finished: the window was closed
+ * while it was set up or rendering (LUNA 3.1.3 unloads a closed window, and a render stops
+ * with it). Offer to pick it up again, when its job was kept, or to remove it.
+ */
+async function checkLeftovers() {
+  const left = SwellLogic.leftovers(session);
+  const run = await prefs?.get('run').catch(() => undefined);
+  if (!left.length) {
+    $('leftover').hidden = true;
+    if (run) await prefs.set('run', null).catch(() => undefined);
+    return;
+  }
+  const resumable = run && left.some((t) => t.id === run.tempId) ? await SwellLogic.resumeJob(session, run).catch(() => undefined) : undefined;
+  $('leftover-text').textContent = resumable
+    ? (run.stage === 'render'
+      ? 'The window closed while a swell was rendering, which stops the render. Its effect is still set up: resume to render it again.'
+      : 'The window closed while a swell was set up. Its effect is still on the temporary track.')
+    : `"${left[0].name.value}" is left over from a swell that didn't finish.`;
+  $('resume').hidden = !resumable;
+  $('resume').onclick = () => guarded(async () => {
+    job = resumable;
+    $('leftover').hidden = true;
+    await keepRun('ready');
+    $('foot').textContent = 'Picked up where it stopped. Tweak the plugin, then Render swell.';
+    say('Ready. Adjust the plugin, then Render swell.');
+  });
+  $('clean').onclick = () => guarded(async () => {
+    const n = await SwellLogic.cleanUp(session, left);
+    await prefs?.set('run', null).catch(() => undefined);
+    $('leftover').hidden = true;
+    say(n === 1 ? 'Removed the leftover temporary track.' : `Removed ${n} leftover temporary tracks.`);
+  });
+  $('leftover').hidden = false;
 }
 
 async function stopAudition() {
@@ -289,8 +408,13 @@ async function bindSession() {
   sessionOffs.push(session.musical.timeline.onChange(showSelection));
   sessionOffs.push(session.tracks.onChange(() => { showSelection(); if ($('source').value === 'session') fillExisting(); }));
   await Promise.all([...session.tracks.items, ...session.buses.items].map((c) => c.effects.load()));
+  await session.undoHistory.load().catch(() => undefined);
+  sessionOffs.push(session.undoUid.onChange(updateButtons));
+  const saved = await SwellLogic.recall(session).catch(() => undefined);
+  last = saved?.sessionUid === session.id ? saved : null;
   showSelection();
   showSource();
+  await checkLeftovers();
 }
 
 function wire() {
@@ -312,10 +436,13 @@ function wire() {
   $('prepare').onclick = prepare;
   $('render').onclick = render;
   $('cancel').onclick = cancel;
+  $('again').onclick = tryAnother;
+  $('undo-all').onclick = undoAll;
   $('open').onclick = () => job && job.slot.openEditor().catch(fail);
   $('audition').onclick = toggleAudition;
-  // Best effort: don't leave the temporary track behind if the window closes mid-job.
-  window.addEventListener('pagehide', () => { if (job) void SwellLogic.cancel(job); });
+  // Best effort: don't leave the temporary track behind if the window closes mid-job. LUNA
+  // 3.1.3 may remove the page before this runs; then checkLeftovers() offers it next time.
+  window.addEventListener('pagehide', () => { if (job && !busy) void SwellLogic.cancel(job); });
 }
 
 async function connect() {
@@ -329,7 +456,8 @@ async function connect() {
     }
   }
   Luna.bindShortcuts(luna);
-  void help.firstRun(luna.preferences.context(SwellPresets.PREFS)).catch(() => undefined);
+  prefs = luna.preferences.context(SwellPresets.PREFS);
+  void help.firstRun(prefs).catch(() => undefined);
   const me = await luna.gui.thisInstance().catch(() => undefined);
   if (me?.addOnId) addOnId = me.addOnId;
   await luna.plugins.load();
@@ -366,7 +494,17 @@ const TOUR_STEPS = [
   {
     title: 'Set up, tweak, render',
     target: ['#idle-actions', '#job-actions'],
-    body: '<p><b>Set up swell</b> puts the effect on a temporary track and opens its window. Adjust it, and use <b>Audition</b> to hear the print.</p><p>Then <b>Render swell</b> places it on a Swell track under yours. <b>Cancel</b> removes the temporary track.</p>',
+    body: '<p><b>Set up swell</b> puts the effect on a temporary track and opens its window. Adjust it, and use <b>Audition</b> to hear the print.</p><p>Then <b>Render swell</b> places it on a Swell track under yours. <b>Cancel</b> removes the temporary track. Keep this window open while it renders.</p>',
+  },
+  {
+    title: 'Try Another',
+    target: ['#again', '#idle-actions'],
+    body: '<p>After a swell is placed, pick a different reverb, delay or preset and click <b>Try Another</b>. It removes the last swell and sets up the new effect over the same audio, with its window open to tweak and audition.</p><p>Then <b>Render swell</b> puts it where the old one was.</p>',
+  },
+  {
+    title: 'Undo All',
+    target: ['#undo-all', '#idle-actions'],
+    body: '<p><b>Undo All</b> removes the last swell in one click, with the Swell track if the swell made it, and any leftover temporary track.</p><p>If you edited something else since, only the swell goes, and your edits stay.</p>',
   },
   {
     title: 'Save presets',
